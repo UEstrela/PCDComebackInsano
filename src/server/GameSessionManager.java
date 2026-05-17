@@ -30,10 +30,8 @@ public class GameSessionManager {
 
         GameSession session = new GameSession(gameCode, numTeams, playersPerTeam, numQuestions);
         sessions.put(gameCode, session);
-        pool.submit(session);
-        if (pool.getActiveTasks() >= 5 && !pool.isQueueEmpty()) {
-            System.out.println("Max concurrent games reached, game " + gameCode + " queued.");
-        }
+        // Nota: o GameHandler desta sessão será lançado pela GameStartBarrier
+        // quando todos os jogadores previstos se registarem (requisito 4.5).
         return session;
     }
 

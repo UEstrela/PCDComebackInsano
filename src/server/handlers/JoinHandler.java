@@ -52,10 +52,17 @@ public class JoinHandler {
         client.setUsername(username);
         client.setGameId(gameId);
 
-        // Count down the start latch
-        session.getStartLatch().countdown();
-
-        // Send welcome message
+        // Informar o cliente que entrou com sucesso e está à espera dos restantes
         client.send(new WelcomeMessage("Welcome " + username + "! Waiting for other players..."));
+
+        // Aguardar na barreira até todos os jogadores estarem registados.
+        // O último jogador a chegar dispara gameHandler.start() (requisito 4.5).
+        // Esta thread (ClientThread/DealWithClient) fica bloqueada aqui até todos entrarem,
+        // depois continua o seu ciclo normal de processamento de mensagens.
+        try {
+            session.getStartBarrier().await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

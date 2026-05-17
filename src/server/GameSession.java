@@ -8,7 +8,15 @@ import java.util.*;
 import java.util.List;
 import java.util.ArrayList;
 
-public class GameSession implements Runnable {
+/**
+ * Contentor de dados de uma sessão de jogo.
+ *
+ * Gere os dados do jogo: jogadores, equipas, conexões, pergunta atual e latch.
+ * A lógica do ciclo do jogo foi movida para GameHandler (requisito 1.3).
+ * O arranque do GameHandler é feito pela GameStartBarrier (requisito 4.5).
+ */
+public class GameSession {
+
     private final String gameCode;
     private final int numTeams;
     private final int playersPerTeam;
@@ -18,15 +26,20 @@ public class GameSession implements Runnable {
     private final Map<String, Player> players = new HashMap<>();
     private final Map<String, Team> teams = new HashMap<>();
     private final Map<String, ClientConnection> clientConnections = new HashMap<>();
-    private final ModifiedCountdownLatch startLatch;
+
+    // Thread dedicada ao ciclo do jogo (requisito 1.3)
+    private final GameHandler gameHandler;
+
+    // Barreira genérica que lança gameHandler.start() quando todos os jogadores entram (requisito 4.5)
+    private final GameStartBarrier startBarrier;
 
     private Quiz quiz;
     private volatile boolean gameStarted = false;
     private volatile boolean gameEnded = false;
 
-    // Current round state
-    private ModifiedCountdownLatch currentLatch;
-    private Question currentQuestion;
+    // Estado da ronda atual (acedido pelo GameHandler e pelos handlers de resposta)
+    private volatile ModifiedCountdownLatch currentLatch;
+    private volatile Question currentQuestion;
 
     public GameSession(String gameCode, int numTeams, int playersPerTeam, int numQuestions) {
         this.gameCode = gameCode;
@@ -34,10 +47,15 @@ public class GameSession implements Runnable {
         this.playersPerTeam = playersPerTeam;
         this.numQuestions = numQuestions;
         this.totalPlayers = numTeams * playersPerTeam;
-        this.startLatch = new ModifiedCountdownLatch(1, 0, 0, totalPlayers);
 
         loadQuiz();
         initializeTeams();
+
+        // Criar o GameHandler (thread dedicada) — ainda não iniciado
+        this.gameHandler = new GameHandler(this);
+
+        // Criar a barreira que iniciará o GameHandler quando todos os jogadores se registarem
+        this.startBarrier = new GameStartBarrier(totalPlayers, gameHandler);
     }
 
     private void loadQuiz() {
@@ -52,6 +70,10 @@ public class GameSession implements Runnable {
             teams.put(teamId, new Team(teamId));
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Gestão de jogadores e conexões
+    // -------------------------------------------------------------------------
 
     public synchronized boolean addPlayer(Player player) {
         if (players.containsKey(player.getUsername())) {
@@ -94,8 +116,16 @@ public class GameSession implements Runnable {
         return new HashMap<>(players);
     }
 
-    public ModifiedCountdownLatch getStartLatch() {
-        return startLatch;
+    public synchronized Map<String, Team> getTeams() {
+        return new HashMap<>(teams);
+    }
+
+    // -------------------------------------------------------------------------
+    // Getters do estado do jogo
+    // -------------------------------------------------------------------------
+
+    public GameStartBarrier getStartBarrier() {
+        return startBarrier;
     }
 
     public String getGameCode() {
@@ -106,8 +136,24 @@ public class GameSession implements Runnable {
         return gameStarted;
     }
 
+    public void setGameStarted(boolean started) {
+        this.gameStarted = started;
+    }
+
+    public boolean isGameEnded() {
+        return gameEnded;
+    }
+
     public int getTotalPlayers() {
         return totalPlayers;
+    }
+
+    public int getNumQuestions() {
+        return numQuestions;
+    }
+
+    public Quiz getQuiz() {
+        return quiz;
     }
 
     public int getConnectedPlayersCount() {
@@ -116,35 +162,49 @@ public class GameSession implements Runnable {
 
     public boolean canContinueGame() {
         if (players.size() < 2) {
-            return false; // Need at least 2 players
+            return false;
         }
-
-        // Count teams with at least one player
         long teamsWithPlayers = teams.values().stream()
                 .filter(team -> !team.getPlayers().isEmpty())
                 .count();
-
-        return teamsWithPlayers >= 2; // Need at least 2 teams with players
+        return teamsWithPlayers >= 2;
     }
+
+    // -------------------------------------------------------------------------
+    // Estado da ronda atual (usado pelo GameHandler e AnswerHandler)
+    // -------------------------------------------------------------------------
 
     public Question getCurrentQuestion() {
         return currentQuestion;
     }
 
+    public synchronized void setCurrentQuestion(Question question) {
+        this.currentQuestion = question;
+    }
+
+    public synchronized void setCurrentLatch(ModifiedCountdownLatch latch) {
+        this.currentLatch = latch;
+    }
+
+    /**
+     * Chamado pelo AnswerHandler quando um jogador responde a uma pergunta individual.
+     * Faz countdown no latch e atribui a pontuação com o fator de bónus.
+     */
     public void playerAnswered(Player player, boolean isCorrect) {
-        if (currentLatch != null && !currentQuestion.isTeam()) {
-            int factor = currentLatch.countdown();
-            int points = isCorrect ? currentQuestion.getPoints() * factor : 0;
+        ModifiedCountdownLatch latch = currentLatch;
+        Question question = currentQuestion;
+        if (latch != null && question != null && !question.isTeam()) {
+            int factor = latch.countdown();
+            int points = isCorrect ? question.getPoints() * factor : 0;
             player.addScore(points);
         }
     }
 
-    public synchronized Map<String, Team> getTeams() {
-        return new HashMap<>(teams);
-    }
+    // -------------------------------------------------------------------------
+    // Broadcast e placar (usado pelo GameHandler)
+    // -------------------------------------------------------------------------
 
-    private void broadcast(Message message) {
-        // Create a list to avoid ConcurrentModificationException
+    synchronized void broadcast(Message message) {
         List<String> toRemove = new ArrayList<>();
         for (Map.Entry<String, ClientConnection> entry : clientConnections.entrySet()) {
             ClientConnection connection = entry.getValue();
@@ -154,149 +214,17 @@ public class GameSession implements Runnable {
                 try {
                     connection.send(message);
                 } catch (Exception e) {
-                    // Connection failed, mark for removal
                     toRemove.add(entry.getKey());
                     connection.disconnect();
                 }
             }
         }
-        // Remove disconnected connections
         for (String username : toRemove) {
             clientConnections.remove(username);
         }
     }
 
-    @Override
-    public void run() {
-        try {
-            System.out.println("Game " + gameCode + ": Waiting for " + totalPlayers + " players...");
-            startLatch.await();
-
-            System.out.println("Game " + gameCode + ": All players connected! Starting game...");
-            gameStarted = true;
-
-            // Send countdown start signal to all clients simultaneously
-            broadcast(new StartGameMessage(3));
-            Thread.sleep(3500); // Give clients time to prepare countdown
-
-            for (int i = 0; i < numQuestions && !gameEnded; i++) {
-                Question question = quiz.getRandomQuestion();
-                if (question == null) {
-                    System.out.println("Game " + gameCode + ": No more questions available, ending game");
-                    break;
-                }
-
-                broadcast(new QuestionMessage(question, 30));
-
-                if (question.isTeam()) {
-                    handleTeamRound(question);
-                } else {
-                    handleIndividualRound(question);
-                }
-
-                broadcast(new ScoreboardMessage(getScoreboard()));
-                Thread.sleep(5500);
-            }
-
-            broadcast(new GameOverMessage(getFinalScoreboard()));
-            endGame();
-
-        } catch (InterruptedException e) {
-            System.out.println("Game " + gameCode + " interrupted");
-            endGame();
-        }
-    }
-
-
-
-    private void handleIndividualRound(Question question) throws InterruptedException {
-        currentQuestion = question;
-        currentLatch = new ModifiedCountdownLatch(2, 2, 30000, totalPlayers);
-
-        for (Player player : players.values()) {
-            player.setHasAnswered(false);
-        }
-
-        currentLatch.await(30000);
-    }
-
-    private void handleTeamRound(Question question) throws InterruptedException {
-        currentQuestion = question;
-
-        BarrierAction barrierAction = (barrier) -> {
-            int points = barrier.getQuestion().getPoints();
-            if (barrier.getCorrectCount() == barrier.getParties()) {
-                return points;
-            } else if (barrier.getCorrectCount() > 0) {
-                return points;
-            } else {
-                return 0;
-            }
-        };
-
-        int activeTeams = 0;
-        for (Team team : teams.values()) {
-            if (team.getPlayers().size() > 0) {
-                activeTeams++;
-            }
-        }
-
-        ModifiedCountdownLatch teamLatch = new ModifiedCountdownLatch(1, 1, 30000, activeTeams);
-        List<Thread> teamThreads = new ArrayList<>();
-
-        for (Team team : teams.values()) {
-            int teamSize = team.getPlayers().size();
-            if (teamSize > 0) {
-                CustomTeamBarrier barrier = new CustomTeamBarrier(teamSize, barrierAction, question);
-                team.setBarrier(barrier);
-
-                Thread teamThread = new Thread(() -> {
-                    try {
-                        barrier.await();
-                    } catch (InterruptedException e) {
-                        System.out.println("Team " + team.getTeamId() + " thread interrupted");
-                    } finally {
-                        teamLatch.countdown();
-                    }
-                });
-                teamThread.start();
-                teamThreads.add(teamThread);
-            }
-        }
-
-        for (Player player : players.values()) {
-            player.setHasAnswered(false);
-        }
-
-        // Wait for all teams to complete barrier await
-        boolean allDone = teamLatch.await(30000);
-        if (!allDone) {
-            // Interrupt remaining threads
-            for (Thread t : teamThreads) {
-                if (t.isAlive()) {
-                    t.interrupt();
-                }
-            }
-        }
-
-        // Now score all teams in main thread
-        for (Team team : teams.values()) {
-            if (team.getPlayers().size() > 0 && team.getBarrier() != null) {
-                int points = question.getPoints();
-                boolean allCorrect = team.getBarrier().getCorrectCount() == team.getBarrier().getParties();
-                int scorePerCorrect = allCorrect ? points * 2 : points;
-
-                for (Player player : team.getPlayers()) {
-                    Boolean correct = team.getBarrier().getPlayerCorrectness().get(player.getUsername());
-                    if (correct != null && correct) {
-                        player.addScore(scorePerCorrect);
-                    }
-                }
-            }
-        }
-    }
-
-    private List<PlayerScore> getScoreboard() {
+    synchronized List<PlayerScore> getScoreboard() {
         List<PlayerScore> scores = new ArrayList<>();
         for (Player player : players.values()) {
             scores.add(new PlayerScore(player.getUsername(), player.getCurrentScore(), player.getTeamId()));
@@ -305,33 +233,34 @@ public class GameSession implements Runnable {
         return scores;
     }
 
-    private List<PlayerScore> getFinalScoreboard() {
+    List<PlayerScore> getFinalScoreboard() {
         return getScoreboard();
     }
 
-    public void endGameEarly() {
-        if (gameEnded) return; // Already ending
+    // -------------------------------------------------------------------------
+    // Terminar o jogo
+    // -------------------------------------------------------------------------
 
+    public void endGameEarly() {
+        if (gameEnded) return;
         gameEnded = true;
         System.out.println("Game " + gameCode + ": Ending early due to insufficient players");
-
-        // Send early game over message with termination flag
         broadcast(new GameOverMessage(getFinalScoreboard(), true));
-
-        for (ClientConnection connection : clientConnections.values()) {
-            connection.disconnect();
+        synchronized (this) {
+            for (ClientConnection connection : clientConnections.values()) {
+                connection.disconnect();
+            }
         }
-
         GameSessionManager.getInstance().removeSession(gameCode);
     }
 
-    private void endGame() {
+    void endGame() {
         gameEnded = true;
-
-        for (ClientConnection connection : clientConnections.values()) {
-            connection.disconnect();
+        synchronized (this) {
+            for (ClientConnection connection : clientConnections.values()) {
+                connection.disconnect();
+            }
         }
-
         GameSessionManager.getInstance().removeSession(gameCode);
     }
 }
